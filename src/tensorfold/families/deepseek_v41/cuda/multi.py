@@ -148,6 +148,12 @@ KEEP_SHRINK_MIN = int(os.environ.get("TF_DS_KEEP_SHRINK_MIN") or 131072)
 # this rank's disk (spill.py: TF_DS_SPILL_DIR, N GiB at most, unused ones gone after TF_DS_SPILL_MAX_AGE_H), so a
 # prompt that continues one the window no longer holds (a restart, an eviction) reads its rows back instead of filling
 # them: rank 0 offers the spilled boundary when it is past every kept prompt's, and every rank must hold it
+# TF_DS_REPLY_RESERVE=N (default 16384): reply positions a stream's extent holds at admission. The extent grows as the
+# reply nears its end (in place, else moved to a free extent, else after kept prompts give theirs back), so a large or
+# unset max_tokens does not hold the window from the other streams. A reply the window has no room for waits (new
+# requests too) until another stream ends; only when every live stream waits does the newest end ("length").
+# 0: the whole max_tokens up front, as before
+REPLY_RESERVE = int(os.environ.get("TF_DS_REPLY_RESERVE") or 16384)
 
 
 ALIGN = 2048                     # extents start and end on multiples of this many positions
@@ -936,6 +942,8 @@ class MultiDecoder:
             raise ValueError(f"a prompt of {len(s.prompt)} tokens leaves no room in the {self.extents.total}-token "
                              "context")
         s.count = max(1, min(s.count, room))
+        if any(x.waiting for x in self.streams.values()):
+            raise NoRoom("a reply waits for room in the window; a new request waits until a stream ends")
         if not self.free:
             raise NoRoom("every stream slot is busy")
         if not self._room(self._need(s)):
@@ -964,10 +972,101 @@ class MultiDecoder:
             return []
         return [[int(ref.slot), str(ref.key)] + ([bool(self.e.adapter_ok(ref))] if check else [])]
 
-    def _need(self, s: Stream) -> int:
-        """A stream's positions: its prompt, its reply, a round's rows and its extent's scratch row (a group long)."""
+    def _need(self, s: Stream, reply: int | None = None) -> int:
+        """A stream's positions: its prompt, ``reply`` reply positions (default: what admission reserves, see
+        REPLY_RESERVE), a round's rows and its extent's scratch row (a group long)."""
 
-        return len(s.prompt) + s.count + self.max_rows + 8 + 4
+        if reply is None:
+            reply = s.count if REPLY_RESERVE <= 0 else min(s.count, REPLY_RESERVE)
+        return len(s.prompt) + reply + self.max_rows + 8 + 4
+
+    def _needs(self, s: Stream) -> bool:
+        """Whether live stream ``s``'s extent would not hold the round after next (nor already all of its reply)."""
+
+        margin = self.max_rows + 8 + 4
+        return self._need(s, s.count) > s.size and s.st.sc.length + 2 * margin > s.size
+
+    def _grow(self, s: Stream) -> bool:
+        """Before a round: a live stream whose extent would not hold the round after next gets a larger one (twice its
+        reply positions, at least REPLY_RESERVE more, at most its max_tokens; where that does not fit, the least that
+        holds the round after next): grown in place, else moved to a free extent (its rows copied), else in place or
+        moved after the oldest kept prompts gave room back. False when the window has no room for it now (its extent
+        as it was; ``_make_room`` decides). A function of state every rank holds (extents, kept prompts, lengths,
+        counts), so every rank grows the same."""
+
+        if not self._needs(s):
+            return True
+        sc, margin, ex = s.st.sc, self.max_rows + 8 + 4, self.extents
+        reply = s.size - len(s.prompt) - margin
+        want = ex.size(self._need(s, min(s.count, max(2 * reply, reply + max(REPLY_RESERVE, ALIGN)))))
+        least = min(want, ex.size(max(s.size + 1, sc.length + 2 * margin)))
+        sizes = (want,) if least == want else (want, least)
+
+        def fit(held: bool = True) -> bool:
+            for size in sizes:
+                if held and ex.take_at(s.base + s.size, size - s.size):
+                    self._resize(s, s.base, size, "grown")
+                    return True
+                base = ex.take(size)
+                if base is not None:
+                    self._resize(s, base, size, "moved", held=held)
+                    return True
+            return False
+
+        while not fit():
+            if not self.kept:
+                break
+            oldest = min(self.kept.values(), key=lambda k: k.tick)
+            if not (KEEP_SHRINK and self._shrink(oldest, least)):
+                self._forget(oldest)
+        else:
+            return True
+        ex.give(s.base, s.size)                          # last: anywhere, its own extent included
+        if fit(held=False):
+            return True
+        if not ex.take_at(s.base, s.size):
+            raise RuntimeError("a stream's own extent was not free to take back")
+        return False
+
+    def _make_room(self, live: list[Stream]) -> list[Stream]:
+        """Before a round: each live stream's extent grows, oldest first. One that cannot grow waits, out of the
+        rounds with its rows in place, and so does every newer one that needs to grow, so the oldest gets the room
+        first; a new request waits too (``admit``). A waiting stream goes on when a stream that ends gives its extent
+        back. When every live stream waits and no prompt is filling, nothing would give room back: the newest (the
+        only one, when it fills the window alone) ends at what its extent holds (finish "length"). Returns the
+        streams this round runs. A function of state every rank holds, so every rank decides the same."""
+
+        live = sorted(live, key=lambda s: s.sid)
+        blocked = False
+        for s in live:
+            s.waiting = self._needs(s) if blocked else not self._grow(s)
+            blocked = blocked or s.waiting
+        if live and all(s.waiting for s in live) and not self.filling:
+            s, margin = live[-1], self.max_rows + 8 + 4
+            s.waiting = False
+            s.count = max(len(s.out) + 1, s.size - len(s.prompt) - margin)
+            self.keep_stats["window full"] = self.keep_stats.get("window full", 0) + 1
+            if self.e.rank == 0:
+                print(f"[tensorfold] the window is full: stream {s.sid}'s reply ends at {s.count} tokens", flush=True)
+        waits = sum(s.waiting for s in live)
+        if waits:
+            self.keep_stats["waiting"] = self.keep_stats.get("waiting", 0) + 1
+        return [s for s in live if not s.waiting]
+
+    def _resize(self, s: Stream, base: int, size: int, how: str, held: bool = True) -> None:
+        """Stream ``s`` onto positions [base, base + size), taken already: its rows copied there when it moved (also
+        where the two overlap), its old extent given back unless it was (``held`` False), its cache view rebuilt (its
+        length and host ids carried; its rings and compressor inputs are its slot's and stay)."""
+
+        old = s.st.sc
+        if base != s.base:
+            self._copy_rows(s.base, base, s.size)
+            if held:
+                self.extents.give(s.base, s.size)
+        sc = self.m.pool_view(self.pool, s.st.index, base, size)
+        sc.length, sc.host = old.length, old.host
+        s.base, s.size, s.st.sc = base, size, sc
+        self.keep_stats[how] = self.keep_stats.get(how, 0) + 1
 
     def _admit(self, s: Stream, index: int, positions: list[int], reuse: list | None = None) -> None:
         """Its slot, its extent, its image rows (shared from rank 0) and its prompt's chunk steps; ``_fill`` runs
@@ -1308,7 +1407,7 @@ class MultiDecoder:
         if told is None and self.filling:
             s = next((f for f in self.filling if self._quick(f)), self.filling[0])
             owed = self.chunk_s * DECODE_SHARE / max(1e-6, 1.0 - DECODE_SHARE)
-            if not live or self._quick(s) or self.since_fill >= owed:
+            if all(x.waiting for x in live) or self._quick(s) or self.since_fill >= owed:
                 self._send(["fill", s.sid])
                 return self._fill(s)
         if not live and told is None:
@@ -1363,13 +1462,17 @@ class MultiDecoder:
                     torch.cuda.synchronize()
                     marks.append(time.perf_counter())
 
+            live = self._make_room(live)
+            if not live:                                 # every live stream waits for room while a prompt fills
+                self.round_end = time.perf_counter()
+                return []
             want = {s.sid: (min(k, s.count - len(s.out)) if s.draft else 0) for s in live}
             drafting = [s for s in live if want[s.sid] > 0]
             if drafting:                                 # the rows known before the drafts: their Engram rows now
                 self.runner.engram_touch([[*s.st.sc.host[max(0, s.st.sc.length - 8):s.st.sc.length].tolist(),
                                            s.pending] for s in live])
             proposed, confs = {}, {}
-            pre: dict[int, tuple] = {}                   # rank: a constrained stream's chain before the ranking
+            chained: dict[int, tuple] = {}               # rank: a constrained stream's chain before the ranking
             _ht("touched")
             if drafting:
                 rows = self._drafts([s.pending for s in drafting], [s.st.sc.length for s in drafting],
@@ -1377,7 +1480,7 @@ class MultiDecoder:
                 conf_rows = self.drafters[len(drafting)].last_conf
                 even = None
                 if DEPTH_POLICY == "rank":
-                    caps = self._grammar_caps(drafting, rows, want, pre)
+                    caps = self._grammar_caps(drafting, rows, want, chained)
                     ks = self._rank_k(len(live), conf_rows, caps)
                     even = {s.sid: kk for s, kk in zip(drafting, ks)}
                 elif DEPTH_POLICY == "even" and len(drafting) > 1 and \
@@ -1401,8 +1504,8 @@ class MultiDecoder:
                 drafts: list[int] = proposed.get(s.sid, [])
                 if s.constraint is not None:             # the drafts its grammar cannot keep are cut before the forward
                     try:
-                        if s.sid in pre and pre[s.sid][0] == drafts:    # the ranking kept all of them: same window
-                            drafts, grammars[s.sid] = pre[s.sid]
+                        if s.sid in chained and chained[s.sid][0] == drafts:    # the ranking kept all of them: same window
+                            drafts, grammars[s.sid] = chained[s.sid]
                         else:
                             drafts, grammars[s.sid] = constrain.chain(s.constraint, s.pending, drafts)
                     except GrammarError as exc:
