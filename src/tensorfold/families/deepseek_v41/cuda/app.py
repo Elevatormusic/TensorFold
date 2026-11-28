@@ -12,9 +12,10 @@ from tensorfold.server.errors import RequestError
 
 
 # reasoning_effort -> the "Reasoning Effort: N" (1-100) line DeepSeek's encoding puts before the first turn when
-# thinking. DeepSeek names low / high / max (50 / 75 / 100); minimal, medium and xhigh sit between them, so every
-# OpenAI tier reaches the model as its own value (none or off: thinking off). No effort sent: high, as the reference.
-EFFORT_VALUES = {"minimal": 25, "low": 50, "medium": 62, "high": 75, "xhigh": 88, "max": 100}
+# thinking: the map of DeepSeek-V4.1-Flash-1017's own chat_template.jinja. DeepSeek names low / high / max (50 / 75 /
+# 100); the other OpenAI tiers take the value DeepSeek's template gives them (minimal 50, medium and xhigh 75; none or
+# off: thinking off). No effort sent: high, as the reference.
+EFFORT_VALUES = {"minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
 
 
 # The grounding tokens: DeepSeek's encoding keeps them as tokens in an assistant's content and reasoning (a model wrote
