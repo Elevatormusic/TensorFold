@@ -83,6 +83,20 @@ def test_a_reply_grows_in_place_then_moves_with_its_rows(mods):
     assert gaps == md.extents.total - a.size - b.size     # the old extent went back, nothing twice
 
 
+def test_a_reply_takes_the_room_left_when_its_doubled_extent_does_not_fit(mods):
+    multi, spill, root = mods
+    md, _ = _decoder(multi, spill, root)
+    a = _live(multi, md, _prompt(3000, 7), 1000000)
+    while md.extents.take(2048) is not None:         # every other position busy
+        pass
+    md.extents.give(a.base + a.size, 2048)           # but one aligned step right after a's extent
+    base, size, count = a.base, a.size, a.count
+    _near_end(md, a)
+    md._grow(a)
+    assert (a.base, a.size, md.keep_stats.get("grown")) == (base, size + 2048, 1)
+    assert "window full" not in md.keep_stats and a.count == count
+
+
 def test_kept_prompts_give_room_to_a_growing_reply(mods):
     multi, spill, root = mods
     md, _ = _decoder(multi, spill, root, budget=0)
@@ -108,9 +122,43 @@ def test_a_full_window_ends_the_reply_at_its_extent(mods):
         pass
     size = a.size
     _near_end(md, a)
-    md._grow(a)
-    assert (a.size, md.keep_stats.get("window full")) == (size, 1)
+    assert md._make_room([a]) == [a]                 # alone: nothing would give room back
+    assert (a.size, a.waiting, md.keep_stats.get("window full")) == (size, False, 1)
     assert a.count == size - 3000 - md.max_rows - 12 > len(a.out)
+
+
+def test_a_reply_without_room_waits_while_others_run_then_goes_on(mods):
+    multi, spill, root = mods
+    md, _ = _decoder(multi, spill, root)
+    a = _live(multi, md, _prompt(3000, 8), 1000000)
+    b = _live(multi, md, _prompt(2500, 9), 1000000)
+    gaps = list(md.extents.gaps)
+    while md.extents.take(2048) is not None:
+        pass
+    size, count = a.size, a.count
+    _near_end(md, a)
+    assert md._make_room([a, b]) == [b]              # a waits, its rows in place; b runs
+    assert (a.waiting, a.size, a.count, "window full" in md.keep_stats) == (True, size, count, False)
+    with pytest.raises(multi.NoRoom):                # a new request waits behind it
+        md.admit(multi.Stream(_prompt(100, 10), 50, None, draft=False, stop_eos=False))
+    md.extents.gaps = gaps                           # a stream ended: its room is back
+    assert md._make_room([a, b]) == [a, b]
+    assert a.size > size and not a.waiting and a.count == count
+
+
+def test_when_every_reply_waits_the_newest_ends(mods):
+    multi, spill, root = mods
+    md, _ = _decoder(multi, spill, root)
+    a = _live(multi, md, _prompt(3000, 11), 1000000)
+    b = _live(multi, md, _prompt(2500, 12), 1000000)
+    while md.extents.take(2048) is not None:
+        pass
+    count = a.count
+    _near_end(md, a)
+    _near_end(md, b)
+    assert md._make_room([b, a]) == [b]              # oldest first, whatever order: b, the newest, ends
+    assert (a.waiting, a.count, md.keep_stats.get("window full")) == (True, count, 1)
+    assert b.count == b.size - 2500 - md.max_rows - 12
 
 
 def test_reserve_zero_holds_the_whole_reply(mods, monkeypatch):
@@ -120,5 +168,4 @@ def test_reserve_zero_holds_the_whole_reply(mods, monkeypatch):
     s = _live(multi, md, _prompt(3000, 6), 20000)
     assert s.size == md.extents.size(3000 + 20000 + md.max_rows + 12)
     _near_end(md, s)
-    md._grow(s)
-    assert not md.keep_stats
+    assert md._grow(s) and not md.keep_stats
