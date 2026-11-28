@@ -13,9 +13,10 @@ from tensorfold.server.errors import RequestError
 
 
 # reasoning_effort -> the "Reasoning Effort: N" (1-100) line DeepSeek's encoding puts before the first turn when
-# thinking. DeepSeek names low / high / max (50 / 75 / 100); minimal, medium and xhigh sit between them, so every
-# OpenAI tier reaches the model as its own value (none or off: thinking off). No effort sent: high, as the reference.
-EFFORT_VALUES = {"minimal": 25, "low": 50, "medium": 62, "high": 75, "xhigh": 88, "max": 100}
+# thinking: the map of DeepSeek-V4.1-Flash-1017's own chat_template.jinja. DeepSeek names low / high / max (50 / 75 /
+# 100); the other OpenAI tiers take the value DeepSeek's template gives them (minimal 50, medium and xhigh 75; none or
+# off: thinking off). No effort sent: high, as the reference.
+EFFORT_VALUES = {"minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
 
 
 # The grounding tokens: DeepSeek's encoding keeps them as tokens in an assistant's content and reasoning (a model wrote
@@ -35,6 +36,9 @@ class DsApp(App):
             raise ValueError("TF_DS_VISION_TEMPLATE must be placeholder or native")
         self.native_image_template = image_template == "native"
         super().__init__(*args, **kwargs)
+        registry = getattr(self.engine, "adapters", None)
+        if registry is not None:                        # --adapter: each adapter is a model id of its own
+            self.adapter_models = registry.model_map()
         # --vision-max-images: images take DsVision.split's path, not the shared image limits, so its own count
         # check gets the server's value (DsVision's default is 8)
         vision, images = getattr(self.engine, "vision", None), kwargs.get("vision_max_images")
