@@ -562,8 +562,13 @@ class Spill:
                 freed += n
         for p in self.dir.glob("*.partial"):
             p.unlink(missing_ok=True)
+        # Reindex on every pass, not only when something went: an entry
+        # forgotten at write time (``_supersede`` -> ``forget``) leaves the
+        # files it named unnamed while they stay on disk. The sweep above frees
+        # them, but a pass that skips this keeps the read index offering
+        # boundaries from manifests that are no longer on disk.
+        self._reindex()
         if dropped or freed:
-            self._reindex()
             if self.rank == 0:
                 self.log(f"spill recycler: {dropped} manifests and {freed / 2**30:.2f} GiB gone, "
                          f"{len(self.manifests)} kept prompts on disk ({total() / 2**30:.2f} GiB)")
