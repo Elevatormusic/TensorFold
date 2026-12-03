@@ -38,6 +38,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -295,8 +296,22 @@ void proxy_loop(Gather* gp) {
             if (g.nics[d].qps[p]) owner.push_back({g.nics[d].qps[p]->qp_num, p});
     ibv_wc wc[64];
     const volatile uint64_t* doorbell = g.doorbell;
+    // Idle backoff. An unconditional ibv_poll_cq spin costs a whole core per rank, 24/7, also with no request in
+    // flight (measured: utime climbs at ~1.04 cores while stime stays exactly 0, i.e. not one syscall). The proxy
+    // only has work when a gather is on the wire, so after QUIET_SPINS consecutive empty polls it sleeps BACKOFF_US,
+    // and after QUIET_DEEP consecutive empties it sleeps DEEP_US, until a completion or a new doorbell resets it.
+    // Cost: the first gather after an idle stretch waits up to BACKOFF_US (~50 us) longer; a round is ~10 ms, and
+    // every gather after that is at full spin again, because any completion resets the counters.
+    const int backoff_us = env_int("TF_RDMA_BACKOFF_US", 50);
+    const int deep_us = env_int("TF_RDMA_BACKOFF_DEEP_US", 500);
+    const int quiet_spins = env_int("TF_RDMA_QUIET_SPINS", 200);
+    const int quiet_deep = env_int("TF_RDMA_QUIET_DEEP", 2000);
+    const bool backoff_on = backoff_us > 0;
+    int quiet = 0;
     while (g.running.load(std::memory_order_relaxed)) {
         const uint64_t ring = *doorbell;
+        const bool staged = posted != ring;          // a gather is waiting to be sent: never sleep this pass
+        if (staged) quiet = 0;
         while (posted < ring) {
             const uint64_t q = posted + 1;
             const int slot = (int)(q % g.slots);
@@ -334,6 +349,7 @@ void proxy_loop(Gather* gp) {
                 fail(g, "ibv_poll_cq failed");
                 return;
             }
+            if (k > 0) quiet = 0;                     // a completion: the lane is live again, full spin at once
             for (int i = 0; i < k; ++i) {
                 if (wc[i].status != IBV_WC_SUCCESS) {
                     fail(g, std::string("RDMA completion: ") + ibv_wc_status_str(wc[i].status));
@@ -372,6 +388,20 @@ void proxy_loop(Gather* gp) {
                     if (++done[slot] == (g.world - 1) * nd) __atomic_store_n(g.sent + slot, q, __ATOMIC_RELEASE);
                 }
             }
+        }
+        if (staged || !backoff_on) {
+            continue;                                 // work this pass, or the backoff is off (TF_RDMA_BACKOFF_US=0)
+        }
+        // Nothing staged and no completion arrived: back off. A completion or a doorbell bump resets it.
+        if (quiet < quiet_spins) {
+            ++quiet;
+            continue;
+        }
+        if (quiet < quiet_deep) {
+            ++quiet;
+            std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(deep_us));
         }
     }
 }
